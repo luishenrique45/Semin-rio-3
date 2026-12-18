@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<title>OmniStream AI — Persistent Media Player (TV 3.0)</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dashjs/4.7.4/dash.all.min.js"></script>
+<style>
+ body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:24px 16px}
+ .app{max-width:1100px;margin:0 auto;display:flex;flex-direction:column;align-items:center}
+ h2{margin:0 0 14px;text-align:center}
+ .player{position:relative;width:640px;max-width:100%;height:360px;background:#000}
+ video{position:absolute;inset:0;width:100%;height:100%}
+ #ota{z-index:1}
+ #ip{z-index:2;opacity:0}
+ #lost{position:absolute;inset:0;z-index:3;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.7);font-size:28px;color:#f55}
+ #toast{position:absolute;top:8px;right:8px;z-index:4;background:#0a7;padding:6px 10px;border-radius:4px;display:none;max-width:70%}
+ #delay{width:640px;max-width:100%;box-sizing:border-box;margin-top:8px;padding:8px 10px;border-radius:4px;background:#4a3b00;color:#ffd75e;display:none}
+ .controls{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+ .row{display:flex;gap:16px;margin-top:14px;flex-wrap:wrap;justify-content:center;width:100%}
+ canvas{background:#1b1b1b}
+ #log{width:420px;height:200px;overflow:auto;background:#000;font:12px monospace;padding:6px;box-sizing:border-box}
+ button{padding:8px 14px;cursor:pointer}
+ fieldset{border:1px solid #444;margin:10px 0;width:640px;max-width:100%;box-sizing:border-box}
+ input[type=text]{width:100%;box-sizing:border-box;background:#222;color:#eee;border:1px solid #555;padding:4px}
+ select{background:#222;color:#eee;margin:3px 0}
+ .metrics{text-align:center;margin:8px 0 12px}
+</style></head><body>
+<div class="app">
+<h2>OmniStream AI — Handover Preditivo OTA ⇄ IP</h2>
+<div class="player">
+ <video id="ota" loop muted playsinline></video>
+ <video id="ip" loop muted playsinline preload="auto"></video>
+ <div id="lost">SINAL OTA PERDIDO</div>
+ <div id="toast"></div>
+</div>
+<div id="delay"></div>
+<label style="display:block;margin-top:8px"><input type="checkbox" id="viewer"> Modo espectador (oculta avisos e overlays: a troca fica invisível)</label>
+<fieldset><legend>Fontes</legend>
+ <label><input type="radio" name="mode" value="mp4"> Arquivos MP4 locais</label>
+ <label><input type="radio" name="mode" value="vod" checked> Gravado (VOD DASH/MP4 de servidor)</label>
+ <label><input type="radio" name="mode" value="live"> Ao vivo (DASH, dois servidores)</label>
+ <div id="liveCfg" style="display:block">
+  <div>OTA (servidor 1): <select id="presetOta"></select><input type="text" id="urlOta"></div>
+  <div>IP (servidor 2): <select id="presetIp"></select><input type="text" id="urlIp"></div>
+ </div>
+</fieldset>
+<p class="metrics">Fonte: <b id="src">OTA</b> | Estado: <b id="status">-</b> | SNR: <b id="snr">-</b> dB | Previsão t+<span id="hz">3</span>: <b id="pred">-</b> dB | Latência OTA/IP: <b id="lat">-</b></p>
+<div class="controls">
+ <button id="start">▶ Iniciar / Reiniciar</button>
+ <button id="test">🔍 Testar URLs</button>
+ <button onclick="send('degrade')">⛈ Degradar sinal</button>
+ <button onclick="send('recover')">☀ Estabilizar sinal</button>
+</div>
+<div class="row"><canvas id="chart" width="640" height="200"></canvas><div id="log"></div></div>
+</div>
+<script src="/config.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const ota=$('ota'), ip=$('ip');
+const mirrorPort=(window.APP_CONFIG&&window.APP_CONFIG.mirrorPort)||8001;
+const PRESETS={
+ live:[
+  ['DASH-IF livesim2 (testpic_2s, oficial dash.js)','https://livesim2.dashif.org/livesim2/testpic_2s/Manifest.mpd'],
+  ['DASH-IF livesim2 (testpic_2s, SegmentTimeline)','https://livesim2.dashif.org/livesim2/segtimeline_1/testpic_2s/Manifest.mpd'],
+  ['DASH-IF livesim2 (testpic_2s, $Number$)','https://livesim2.dashif.org/livesim2/segtimelinenr_1/testpic_2s/Manifest.mpd'],
+  ['Unified Streaming (live SCTE-35)','https://demo.unified-streaming.com/k8s/live/scte35.isml/.mpd'],
+  ['AWS CloudFront (AWS Elemental)','https://d10gktn8v7end7.cloudfront.net/out/v1/6ee19df3afa24fe190a8ae16c2c88560/index.mpd']],
+ vod:[
+  ['Servidor 1 local (mesmo vídeo)','/static/ota.mp4'],
+  [`Servidor 2 espelho :${mirrorPort} (mesmo vídeo)`,`http://${location.hostname}:${mirrorPort}/static/ota.mp4`],
+  ['Akamai (akamaized.net) - Big Buck Bunny','https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd'],
+  ['Akamai (edgesuite.net) - MESMO conteúdo em outro servidor','https://dash.edgesuite.net/akamai/bbb_30fps/bbb_30fps.mpd'],
+  ['Akamai - Envivio (VOD DASH)','https://dash.akamaized.net/envivio/Envivio-dash2/manifest.mpd'],
+  ['DASH-IF livesim2 (VOD testpic_2s)','https://livesim2.dashif.org/vod/testpic_2s/Manifest.mpd']]
+};
+
+function fillPresets(m){
+  const list=PRESETS[m]||PRESETS.live, defs=[0,1];
+  [['Ota','presetOta',defs[0]],['Ip','presetIp',defs[1]]].forEach(([id,sel,def])=>{
+    const el=$(sel); el.innerHTML=''; list.forEach(([n,u],k)=>el.add(new Option(n,u,false,k===def)));
+    el.onchange=()=>$('url'+id).value=el.value; $('url'+id).value=list[def][1];
+  });
+}
+fillPresets('vod');
+
+let horizon=3, mode='vod', started=false, current='OTA', critical=12;
+let lastDelayMsg='';
+const slots={ota:{el:ota,dash:null}, ip:{el:ip,dash:null}};
+const viewer=()=>$('viewer').checked;
+
+function log(m){const d=$('log');d.innerHTML+=`[${new Date().toLocaleTimeString()}] ${m}<br>`;d.scrollTop=d.scrollHeight}
+function toast(m){
+  if(viewer()) return;
+  const t=$('toast'); t.textContent=m; t.style.display='block';
+  clearTimeout(toast._t); toast._t=setTimeout(()=>t.style.display='none',5000);
+}
+function showDelay(m){
+  lastDelayMsg=m;
+  if(viewer()||!m){$('delay').style.display='none';return}
+  const d=$('delay'); d.textContent=m; d.style.display='block';
+}
+$('viewer').onchange=()=>{
+  if(viewer()){$('delay').style.display='none';$('toast').style.display='none';$('lost').style.display='none'}
+  else if(lastDelayMsg) showDelay(lastDelayMsg);
+};
+
+function updateModeBanner(){
+  if(mode==='vod') showDelay(`📼 Modo GRAVADO: dois servidores com o MESMO vídeo (:${location.port||8000} e :${mirrorPort}). O IP é alinhado ao OTA antes da troca.`);
+  else if(mode==='live') showDelay('🔴 Modo AO VIVO: o streaming IP costuma ter atraso maior que o sinal OTA. O atraso real será medido durante o handover.');
+  else showDelay('');
+}
+document.querySelectorAll('input[name=mode]').forEach(r=>r.onchange=()=>{
+  mode=r.value; $('liveCfg').style.display=mode==='mp4'?'none':'block';
+  if(mode!=='mp4') fillPresets(mode);
+  if(mode!=='live') $('lat').textContent='—';
+  updateModeBanner();
+});
+
+async function diagnose(url,label){
+  try{
+    let r=await fetch(url,{method:'HEAD',cache:'no-store'});
+    if(r.status===405) r=await fetch(url,{headers:{Range:'bytes=0-0'},cache:'no-store'});
+    log(`TESTE ${label}: HTTP ${r.status} ${r.ok?'OK (acessível)':'— indisponível no servidor'}`);
+    return r.ok;
+  }catch(err){
+    log(`TESTE ${label}: sem resposta — CORS bloqueado, servidor fora do ar ou sem internet`);
+    return false;
+  }
+}
+$('test').onclick=()=>{
+  if(mode==='mp4') return log('TESTE: modo MP4 local não usa URLs externas.');
+  diagnose($('urlOta').value,'OTA'); diagnose($('urlIp').value,'IP');
+};
+
+function release(slot){
+  const s=slots[slot];
+  if(s.dash){s.dash.reset();s.dash=null;}
+  s.el.pause();
+  s.el.removeAttribute('src');
+  s.el.load();
+}
+function load(slot,url,muted){
+  release(slot);
+  const s=slots[slot]; s.el.muted=muted;
+  if(mode==='live'||/\.mpd(\?|$)/i.test(url)||/\/\.mpd$/i.test(url)){
+    s.dash=dashjs.MediaPlayer().create();
+    if(mode==='live'){
+      const targetDelay=slot==='ota'?2:5;
+      s.dash.updateSettings({streaming:{delay:{liveDelay:targetDelay},liveCatchup:{enabled:false}}});
+    }
+    s.dash.initialize(s.el,url,true);
+    s.dash.on('error',e=>{const er=e.error||{};
+      log(`ERRO DASH (${slot}) código ${er.code??'?'}: ${er.message||'falha ao carregar'} — testando a URL...`);
+      diagnose(url,slot.toUpperCase());});
+    log(`[${slot.toUpperCase()}] carregando ${url}`);
+  } else {
+    s.el.src=url;
+    s.el.play().catch(err=>log(`[${slot.toUpperCase()}] aviso play(): ${err.message||err}`));
+  }
+}
+function latency(slot){
+  const d=slots[slot].dash; if(!d) return NaN;
+  try{return d.getCurrentLiveLatency()}catch(e){return NaN}
+}
+
+// ---------- chaveamento sem emenda ----------
+let syncTimer=null, okTicks=0, ipReadySent=false, liveMismatchLogged=false;
+
+function wrapDiff(d, dur){
+  if(isFinite(dur)&&dur>1){
+    while(d>dur/2) d-=dur;
+    while(d<-dur/2) d+=dur;
+  }
+  return d;
+}
+function offset(){ // segundos que o IP está ATRASADO em relação ao OTA (>0 = IP atrasado)
+  if(mode==='live'){
+    const f=slots.ota.dash,t=slots.ip.dash; if(!f||!t) return NaN;
+    try{return f.timeAsUTC()-t.timeAsUTC()}catch(e){return NaN}
+  }
+  return wrapDiff(ota.currentTime-ip.currentTime, ota.duration);
+}
+function clampTime(t, el){
+  const d=el.duration;
+  if(!isFinite(d)||d<=0.1) return Math.max(0,t);
+  return ((t%d)+d)%d;
+}
+function preSyncTick(){
+  if(ip.readyState<1||ip.seeking) return;
+  if(mode==='live'){
+    const d=offset();
+    if(isNaN(d)||Math.abs(d)>25){
+      ip.playbackRate=1;
+      if(!liveMismatchLogged&&ip.readyState>=3){
+        liveMismatchLogged=true;
+        log('Streams ao vivo com linhas do tempo distintas: troca será feita sem busca temporal.');
+      }
+      if(ip.readyState>=3&&!ip.paused&&++okTicks>=2&&!ipReadySent){
+        ipReadySent=true; send('ip_ready');
+        log('IP ao vivo pronto (bufferizado)');
+      }
+      return;
+    }
+    if(ip.readyState<2) return;
+    if(Math.abs(d)>0.8){
+      const t=slots.ip.dash;
+      try{
+        const target=t.time()+d;
+        const sk=ip.seekable;
+        if(sk&&sk.length>0){
+          const lo=sk.start(0), hi=sk.end(sk.length-1);
+          if(target>=lo&&target<=hi) t.seek(target);
+        }
+      }catch(e){}
+      ip.playbackRate=1; okTicks=0; return;
+    }
+    ip.playbackRate=Math.abs(d)<0.05?1:1+Math.max(-0.08,Math.min(0.08,d*0.3));
+    if(ip.readyState>=3&&!ip.paused&&Math.abs(d)<0.30){
+      if(++okTicks>=3&&!ipReadySent){ipReadySent=true;send('ip_ready');
+        log(`IP pronto: bufferizado e alinhado ao OTA (diferença ${d.toFixed(2)} s)`);}
+    } else okTicks=0;
+    return;
+  }
+
+  if(ip.readyState<2) return;
+  const d=offset(); if(isNaN(d)) return;
+  if(Math.abs(d)>0.35){ // desalinhamento grande: seek silencioso enquanto oculto
+    ip.currentTime=clampTime(ota.currentTime+0.04, ip);
+    ip.playbackRate=1; okTicks=0; return;
+  }
+  // ajuste fino contínuo via playbackRate enquanto oculto (até ±15% fora, ±4% perto)
+  const gain=Math.abs(d)>0.08?0.15:0.04;
+  ip.playbackRate=Math.abs(d)<0.015?1:1+Math.max(-gain,Math.min(gain,d*0.9));
+  if(ip.readyState>=3&&!ip.paused&&Math.abs(d)<0.04){
+    if(++okTicks>=3&&!ipReadySent){ipReadySent=true;send('ip_ready');
+      log(`IP pronto: bufferizado e alinhado ao OTA (diferença ${d.toFixed(2)} s)`);}
+  } else if(Math.abs(d)>=0.05) okTicks=0;
+}
+function startPreSync(){stopPreSync();okTicks=0;ipReadySent=false;liveMismatchLogged=false;syncTimer=setInterval(preSyncTick,100)}
+function stopPreSync(){if(syncTimer){clearInterval(syncTimer);syncTimer=null} ip.playbackRate=1}
+
+function crossfade(fromEl,toEl,ms=120){ // áudio: transição rápida e sem clique nem eco
+  toEl.muted=false; fromEl.muted=false; toEl.volume=0; fromEl.volume=1;
+  const t0=performance.now();
+  (function step(){const k=Math.min(1,(performance.now()-t0)/ms); toEl.volume=k; fromEl.volume=1-k;
+    if(k<1) requestAnimationFrame(step); else {fromEl.muted=true; fromEl.volume=1; toEl.volume=1}})();
+}
+
+let otaUrl='', ipUrl='';
+function hostOf(u){try{return new URL(u,location.href).host}catch(e){return u}}
+
+let pendTimer=null;
+const ipPlayable=()=>ip.readyState>=3&&!ip.paused&&!ip.seeking;
+function cancelPending(){if(pendTimer){clearInterval(pendTimer);pendTimer=null}}
+
+function seekAndRun(el, targetTime, cb){
+  const d=wrapDiff(targetTime-el.currentTime, el.duration);
+  if(isNaN(d)||(Math.abs(d)<=0.12&&!el.seeking)) return cb();
+  let done=false;
+  const onSeeked=()=>{if(done)return;done=true;el.removeEventListener('seeked',onSeeked);cb();};
+  el.addEventListener('seeked',onSeeked);
+  el.currentTime=clampTime(targetTime, el);
+  setTimeout(onSeeked,450);
+}
+
+function doSwitchIP(){
+  cancelPending();
+  const finish=()=>{
+    show('IP');
+    toast('IA evitou a interrupção: streaming IP ativo'+(mode==='live'?' (com atraso ao vivo)':''));
+  };
+  if(mode!=='live') return seekAndRun(ip, ota.currentTime+0.03, finish);
+  finish();
+}
+function requestSwitchIP(){
+  cancelPending();
+  if(ipPlayable()) return doSwitchIP();
+  log('IP ainda carregando: troca assim que estiver reproduzindo...');
+  const t0=Date.now();
+  pendTimer=setInterval(()=>{
+    if(ipPlayable()) doSwitchIP();
+    else if(Date.now()-t0>6000){
+      cancelPending(); stopPreSync(); release('ip');
+      log(`ERRO: o servidor do IP não respondeu. Mantendo OTA. Confira se a porta ${mirrorPort} está ativa.`);
+      send('ip_failed');
+    }
+  },100);
+}
+function requestSwitchOTA(){
+  cancelPending(); stopPreSync();
+  if(ota.paused) ota.play().catch(()=>{});
+  const finish=()=>{
+    show('OTA');
+    toast('Sinal OTA estabilizado: retorno ao sinal aberto (economia de banda)');
+  };
+  if(mode!=='live'&&ota.readyState>=2) return seekAndRun(ota, ip.currentTime+0.03, finish);
+  finish();
+}
+
+function show(target){
+  const toIP=target==='IP', to=toIP?ip:ota, from=toIP?ota:ip;
+  stopPreSync();
+  if(!toIP && to.paused){ to.play().catch(()=>{}); }
+  ip.style.opacity=toIP?1:0;         // o IP fica POR CIMA do OTA: sem tela preta entre os dois
+  crossfade(from,to);
+  current=target; $('src').textContent=target+' ('+hostOf(target==='IP'?ipUrl:otaUrl)+')';
+  if(!toIP) setTimeout(()=>{ if(current==='OTA') release('ip'); },400); // failback: libera a banda da internet
+}
+
+const fmt=v=>isNaN(v)?'—':v.toFixed(1)+'s';
+
+// ---------- WebSocket com reconexão ----------
+let ws=null;
+function send(c){
+  if((c==='degrade'||c==='recover')&&!started) return toast('Clique em Iniciar primeiro');
+  if(!ws||ws.readyState!==WebSocket.OPEN) return log('WebSocket ainda conectando... tente novamente em 1s.');
+  ws.send(JSON.stringify({cmd:c}));
+}
+
+const hist=[], preds=[];
+function connectWS(){
+  ws=new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen=()=>log('WebSocket conectado ao controlador ABNT NBR 25608');
+  ws.onclose=()=>{log('WebSocket desconectado. Reconectando em 2s...'); setTimeout(connectWS,2000);};
+  ws.onmessage=e=>{
+    const m=JSON.parse(e.data);
+    if(m.type==='TELEMETRY'){
+      critical=m.critical; horizon=m.horizon; $('hz').textContent=horizon;
+      hist.push(m.snr); preds.push(m.pred); if(hist.length>60){hist.shift();preds.shift()}
+      $('snr').textContent=m.snr; $('pred').textContent=m.pred!=null?m.pred.toFixed(1):'-';
+      $('status').textContent=m.status; draw();
+      $('lost').style.display=(!viewer()&&started&&current==='OTA'&&m.snr<critical)?'flex':'none';
+      if(mode==='live'){
+        const a=latency('ota'),b=latency('ip'); $('lat').textContent=`${fmt(a)} / ${fmt(b)}`;
+        if(current==='IP'){
+          const diff=b-a;
+          let atrasoTxt='com atraso ao vivo';
+          if(!isNaN(diff)){
+            if(diff>0.2) atrasoTxt=`com atraso de ~${diff.toFixed(1)} s em relação ao OTA`;
+            else if(diff<-0.2) atrasoTxt=`adiantado ~${Math.abs(diff).toFixed(1)} s em relação ao OTA`;
+            else atrasoTxt='praticamente sincronizado com o OTA';
+          }
+          showDelay(`🔴 AO VIVO — streaming IP ativo (${atrasoTxt}; latência OTA ${fmt(a)} | IP ${fmt(b)}).`);
+        }
+      }
+    } else if(m.type==='PREPARE_HANDOVER'){
+      log(`API PREPARE_HANDOVER (${m.reason})`);
+      if(!started) return;
+      const url=mode==='mp4'?m.uri:$('urlIp').value; ipUrl=url;
+      load('ip',url,true); // buffering silencioso
+      if(mode==='live') showDelay('⚠ Handover em preparação: o streaming IP ao vivo costuma ter atraso maior que o OTA; alinhando antes da troca.');
+      ip.volume=0; startPreSync();
+    } else if(m.type==='SWITCH_SOURCE'){
+      if(!started) return;
+      log(`API SWITCH_SOURCE target=${m.target}`);
+      if(m.target==='IP') requestSwitchIP();
+      else if(m.target==='OTA'&&current==='IP') requestSwitchOTA();
+    }
+  };
+}
+connectWS();
+
+$('start').onclick=()=>{
+  started=true; current='OTA'; otaUrl=mode==='mp4'?'/static/ota.mp4':$('urlOta').value; $('src').textContent='OTA ('+hostOf(otaUrl)+')';
+  cancelPending(); stopPreSync(); release('ip'); ip.style.opacity=0; ota.muted=false; ota.volume=1;
+  hist.length=0; preds.length=0; $('lost').style.display='none'; $('log').innerHTML='';
+  updateModeBanner();
+  if(mode!=='mp4') diagnose($('urlIp').value,'IP').then(ok=>{if(!ok) log(`⚠ O servidor do IP não responde agora. Confira se a porta ${mirrorPort} está ativa.`)});
+  send('start'); // reinicia o simulador no servidor (SNR volta a 25 dB)
+  load('ota',otaUrl,false);
+};
+
+function draw(){
+  const c=$('chart'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);
+  const y=v=>Math.max(2,Math.min(c.height-2,c.height-(v/30)*c.height)), x=i=>i*(c.width/60);
+  g.strokeStyle='#f55';g.beginPath();g.moveTo(0,y(critical));g.lineTo(c.width,y(critical));g.stroke();
+  g.strokeStyle='#4af';g.beginPath();hist.forEach((v,i)=>i?g.lineTo(x(i),y(v)):g.moveTo(x(i),y(v)));g.stroke();
+  g.strokeStyle='#fa0';g.beginPath();let s=false;
+  preds.forEach((v,i)=>{if(v==null)return;s?g.lineTo(x(i),y(v)):g.moveTo(x(i),y(v));s=true});g.stroke();
+  g.fillStyle='#ccc';g.fillText(`azul: SNR | laranja: previsão t+${horizon} | vermelho: limite crítico (${critical} dB)`,8,12);
+}
+updateModeBanner();
+</script></body></html>
